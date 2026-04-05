@@ -81,6 +81,8 @@ Creates a dedicated VPC, public and private subnets, and routing—documented ou
 - Ingestion: `POST /v1/events` (requires consent + API key)
 - Dashboard APIs (session cookie): `/api/analytics/heatmap`, `/api/analytics/dau`, `/api/analytics/funnel`, `/api/tenants`
 
-## License
+## Team: Kanyarasi
 
-Hackathon / demonstration project.
+* **Kumar Ayush Aman**
+* **Sriyash Bhaskaruni**
+* **Jagruti Kanwar**
