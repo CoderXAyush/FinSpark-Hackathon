@@ -1,0 +1,246 @@
+name: finspark-telemetry
+
+services:
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    hostname: zookeeper
+    container_name: finspark-zookeeper
+    ports:
+      - "${ZOOKEEPER_PORT:-2181}:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper-data:/var/lib/zookeeper/data
+      - zookeeper-log:/var/lib/zookeeper/log
+    networks:
+      - finspark
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka
+    container_name: finspark-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "${KAFKA_EXTERNAL_PORT:-29092}:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:${KAFKA_EXTERNAL_PORT:-29092}
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: ${KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR:-1}
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    networks:
+      - finspark
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 40s
+
+  kafka-init:
+    build:
+      context: ./kafka
+      dockerfile: Dockerfile.kafka-init
+    image: finspark-telemetry-kafka-init:latest
+    container_name: finspark-kafka-init
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_EVENTS_TOPIC: ${KAFKA_EVENTS_TOPIC:-events}
+      KAFKA_EVENTS_PARTITIONS: ${KAFKA_EVENTS_PARTITIONS:-3}
+      KAFKA_EVENTS_REPLICATION: ${KAFKA_EVENTS_REPLICATION:-1}
+    networks:
+      - finspark
+
+  redis:
+    image: redis:7-alpine
+    container_name: finspark-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - redis-data:/data
+    networks:
+      - finspark
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    container_name: finspark-clickhouse
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    environment:
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      # Non-empty password required so the official image allows TCP access for user `default`
+      # (see clickhouse/clickhouse-server entrypoint: empty user+password disables remote `default`).
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-finspark_clickhouse_dev}
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB:-finspark}
+      # Set to 1 in docker/.env to re-run ./clickhouse/init/*.sql when data already exists (fixes UNKNOWN_TABLE if init was skipped).
+      CLICKHOUSE_ALWAYS_RUN_INITDB_SCRIPTS: ${CLICKHOUSE_ALWAYS_RUN_INITDB_SCRIPTS:-}
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+      - ./clickhouse/init:/docker-entrypoint-initdb.d:ro
+    networks:
+      - finspark
+    ulimits:
+      nofile:
+        soft: 262144
+        hard: 262144
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
+
+  postgres:
+    build:
+      context: ./postgres
+      dockerfile: Dockerfile
+    image: finspark-telemetry-postgres:latest
+    container_name: finspark-postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-finspark}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-finspark_dev_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-finspark_meta}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - finspark
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-finspark} -d ${POSTGRES_DB:-finspark_meta}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  ingestion-api:
+    build:
+      context: ../ingestion-api
+      dockerfile: Dockerfile
+    container_name: finspark-ingestion-api
+    ports:
+      - "${INGESTION_PORT:-8080}:8080"
+    environment:
+      HTTP_ADDR: :8080
+      REDIS_ADDR: redis:6379
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_EVENTS_TOPIC:-events}
+      POSTGRES_DSN: postgres://${POSTGRES_USER:-finspark}:${POSTGRES_PASSWORD:-finspark_dev_change_me}@postgres:5432/${POSTGRES_DB:-finspark_meta}?sslmode=disable
+      SYNC_REDIS_ON_START: "true"
+    depends_on:
+      redis:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    networks:
+      - finspark
+
+  kafka-consumer:
+    build:
+      context: ../kafka-consumer
+      dockerfile: Dockerfile
+    container_name: finspark-kafka-consumer
+    environment:
+      KAFKA_BROKERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_EVENTS_TOPIC:-events}
+      KAFKA_GROUP_ID: finspark-clickhouse-writer
+      CLICKHOUSE_ADDR: clickhouse:9000
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-finspark_clickhouse_dev}
+      CLICKHOUSE_DATABASE: finspark
+      BATCH_MAX_MESSAGES: ${BATCH_MAX_MESSAGES:-500}
+      BATCH_FLUSH_MS: ${BATCH_FLUSH_MS:-1000}
+    depends_on:
+      kafka:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      kafka-init:
+        condition: service_completed_successfully
+    networks:
+      - finspark
+
+  dashboard:
+    build:
+      context: ../dashboard
+      dockerfile: Dockerfile
+    container_name: finspark-dashboard
+    ports:
+      - "${DASHBOARD_PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      SESSION_SECRET: ${SESSION_SECRET:-change-me-in-prod}
+      CLICKHOUSE_URL: http://clickhouse:8123
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-finspark_clickhouse_dev}
+      CLICKHOUSE_DATABASE: finspark
+      POSTGRES_URL: postgres://${POSTGRES_USER:-finspark}:${POSTGRES_PASSWORD:-finspark_dev_change_me}@postgres:5432/${POSTGRES_DB:-finspark_meta}
+      DEMO_LOGIN_EMAIL: ${DEMO_LOGIN_EMAIL:-demo@finspark.local}
+      DEMO_LOGIN_PASSWORD: ${DEMO_LOGIN_PASSWORD:-demo}
+      DEMO_TENANT_EXTERNAL_ID: ${DEMO_TENANT_EXTERNAL_ID:-demo-tenant-001}
+      DEMO_LOGIN_ROLE: ${DEMO_LOGIN_ROLE:-tenant_admin}
+      FEDERATION_SECRET: ${FEDERATION_SECRET:-edge-secret}
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - finspark
+
+  sync-worker:
+    build:
+      context: ../sync-worker
+      dockerfile: Dockerfile
+    container_name: finspark-sync-worker
+    environment:
+      CLICKHOUSE_ADDR: clickhouse:9000
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER:-default}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:-finspark_clickhouse_dev}
+      CLICKHOUSE_DATABASE: finspark
+      CLOUD_SYNC_URL: http://dashboard:3000/api/federation/sync
+      FEDERATION_SECRET: ${FEDERATION_SECRET:-edge-secret}
+      SYNC_INTERVAL_SEC: ${SYNC_INTERVAL_SEC:-120}
+      SYNC_WINDOW_HOURS: ${SYNC_WINDOW_HOURS:-24}
+      DEPLOYMENT_LABEL: ${DEPLOYMENT_LABEL:-on_prem_edge}
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      dashboard:
+        condition: service_started
+    networks:
+      - finspark
+
+networks:
+  finspark:
+    name: finspark-telemetry
+
+volumes:
+  zookeeper-data:
+  zookeeper-log:
+  kafka-data:
+  redis-data:
+  clickhouse-data:
+  postgres-data:

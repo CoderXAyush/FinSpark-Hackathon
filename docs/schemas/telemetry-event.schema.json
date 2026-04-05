@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://finspark.local/schemas/telemetry-event.schema.json",
+  "title": "FinSparkTelemetryEvent",
+  "description": "Normalized feature-intelligence event ingested by FinSpark (PII must be hashed/masked before Kafka).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["tenant_id", "user_hash", "feature_id", "timestamp"],
+  "properties": {
+    "tenant_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Tenant identifier (UUID string or stable external tenant id); must match Redis/Postgres registry."
+    },
+    "user_hash": {
+      "type": "string",
+      "minLength": 8,
+      "description": "One-way hash or tokenized user identifier; never raw PII."
+    },
+    "feature_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Taxonomy feature key (e.g. module.subfeature.action)."
+    },
+    "timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "description": "Event time in ISO 8601 (UTC recommended)."
+    },
+    "event_type": {
+      "type": "string",
+      "default": "feature_invocation",
+      "description": "Event classification for funnels and segmentation."
+    },
+    "session_id": {
+      "type": "string",
+      "description": "Optional hashed session identifier for journey correlation."
+    },
+    "journey_id": {
+      "type": "string",
+      "description": "Optional journey / funnel correlation id."
+    },
+    "channel": {
+      "type": "string",
+      "enum": ["web", "mobile", "api", "batch", "unknown"],
+      "default": "unknown"
+    },
+    "deployment_mode": {
+      "type": "string",
+      "enum": ["cloud", "on_prem", "hybrid"],
+      "description": "Deployment context for federated vs centralized analytics."
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": {
+        "type": ["string", "number", "boolean", "null"]
+      },
+      "description": "Non-PII dimensions (limits enforced at ingestion middleware in Phase 2)."
+    }
+  }
+}
